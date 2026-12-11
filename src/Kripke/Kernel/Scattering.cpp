@@ -43,7 +43,7 @@ struct ScatteringSdom {
                   Field_Moment2Legendre   &field_moment_to_legendre) const
   {
 
-    using ExecPolicy = typename Kripke::Arch::Policy_Scattering<AL>::ExecPolicy;
+    using Policy = Kripke::Arch::Policy_Scattering<AL>;
 
     auto sdom_al = getSdomAL(al, sdom_src);
 
@@ -70,7 +70,39 @@ struct ScatteringSdom {
     int num_groups_dst = set_group.size(sdom_dst);
     int num_moments =    set_moment.size(sdom_dst);
 
-    RAJA::kernel<ExecPolicy>(
+    if constexpr(requires { typename Policy::AccumPolicy; }){
+      // The policy gives each thread one phi_out(nm,g,z): keep its running
+      // value in a register over the source groups (and mixed elements),
+      // in the same order, and write phi_out once.
+      RAJA::kernel<typename Policy::AccumPolicy>(
+        camp::make_tuple(
+          RAJA::TypedRangeSegment<Moment>(0, num_moments),
+          RAJA::TypedRangeSegment<Group>(0, num_groups_dst),
+          RAJA::TypedRangeSegment<Zone>(0, num_zones)),
+        KRIPKE_LAMBDA (Moment nm, Group g, Zone z) {
+          Legendre n = moment_to_legendre(nm);
+          GlobalGroup global_g{*g+glower_dst};
+          MixElem mix_start = zone_to_mixelem(z);
+          MixElem mix_stop = mix_start + zone_to_num_mixelem(z);
+
+          double result = phi_out(nm, g, z);
+          for(Group gp{0}; gp < num_groups_src; ++gp){
+            GlobalGroup global_gp{*gp+glower_src};
+
+            double sigs_z = 0.0;
+            for(MixElem mix = mix_start; mix < mix_stop; ++mix){
+              Material mat = mixelem_to_material(mix);
+              double fraction = mixelem_to_fraction(mix);
+              sigs_z += sigs(mat, n, global_g, global_gp) * fraction;
+            }
+            result += sigs_z * phi(nm, gp, z);
+          }
+          phi_out(nm, g, z) = result;
+        }
+      );
+    }
+    else {
+    RAJA::kernel<typename Policy::ExecPolicy>(
         camp::make_tuple(
             RAJA::TypedRangeSegment<Moment>(0, num_moments),
             RAJA::TypedRangeSegment<Group>(0, num_groups_dst),
@@ -97,6 +129,7 @@ struct ScatteringSdom {
             phi_out(nm, g, z) += sigs_z * phi(nm, gp, z);
         }
     );
+    }
   }
 
 };
