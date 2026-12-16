@@ -126,7 +126,20 @@ namespace Kripke {
     void source(Kripke::Core::DataStore &data_store);
 
 
-    void sweepSubdomain(Kripke::Core::DataStore &data_store, Kripke::SdomId sdom_id);
+    // Sweep one subdomain.  With stream_slot >= 0 on a GPU architecture the
+    // sweep is launched asynchronously on that slot of the backend's stream
+    // pool and the returned event completes with it; otherwise it runs as
+    // before and the returned event is empty.
+    RAJA::resources::Event sweepSubdomain(Kripke::Core::DataStore &data_store,
+                                          Kripke::SdomId sdom_id,
+                                          int stream_slot = -1);
+
+    // Number of pooled streams sweeps may use concurrently (0 if the
+    // architecture runs sweeps synchronously).
+    int numSweepStreams(Kripke::Core::DataStore &data_store);
+
+    // Wait for the architecture's default device stream (no-op on the host).
+    void synchronizeDevice(Kripke::Core::DataStore &data_store);
 
 
     template<typename FieldType>
