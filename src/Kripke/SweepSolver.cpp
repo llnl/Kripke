@@ -14,7 +14,6 @@
 #include <Kripke/VarTypes.h>
 #include <algorithm>
 #include <vector>
-#include <vector>
 #include <stdio.h>
 
 using namespace Kripke;
