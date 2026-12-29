@@ -110,18 +110,25 @@ struct SweepSdom {
 
         };
 
-    // A policy that runs on a device stream (camp Cuda or Hip resource) can
-    // be launched on a slot of that backend's stream pool.
+    // Use the resource type for this execution policy: Host, Cuda, or Hip.
     using Res = RAJA::resources::resource_from_pol_t<ExecPolicy>;
+    // GPU: a nonnegative slot selects that stream in CAMP's pool; a negative
+    // slot uses the default resource, as RAJA::kernel did.
+    // CPU: Host ignores the slot, and the sweep executes synchronously.
+    // Res{} selects a pooled GPU stream, so the fallback needs get_default().
+    Res res = stream_slot >= 0 ? Res(stream_slot) : Res::get_default();
+    RAJA::kernel_resource<ExecPolicy>(segments, res, body);
+
+    // For a pooled GPU launch, return a completion event that SweepSolver
+    // waits on before marking this subdomain complete and communicating.
+    // Recording the event does not wait for the sweep to finish.
+    // Host and default-stream calls leave done empty, as before; an empty
+    // event does not mean that a default-stream GPU sweep has finished.
     if constexpr(!std::is_same<Res, RAJA::resources::Host>::value){
       if(stream_slot >= 0){
-        Res res(stream_slot);
-        RAJA::kernel_resource<ExecPolicy>(segments, res, body);
         done = res.get_event_erased();
-        return;
       }
     }
-    RAJA::kernel<ExecPolicy>(segments, body);
   }
 };
 
