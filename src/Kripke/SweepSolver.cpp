@@ -48,16 +48,15 @@ void Kripke::SweepSolver (Kripke::Core::DataStore &data_store, std::vector<SdomI
   }
 
   auto &field_upwind = data_store.getVariable<Field_Adjacency>("upwind");
+  size_t const stream_capacity = Kripke::Kernel::numSweepStreams(data_store);
+  std::vector<RAJA::resources::Event> done;
 
   /* Loop until we have finished all of our work */
   while(comm->workRemaining()) {
-    std::vector<SdomId> sdom_ready;
-    sdom_ready = comm->readySubdomains();
+    auto const sdom_ready = comm->readySubdomains();
 
     // Clear boundary conditions of the ready list
-    for (auto ii = 0; ii < sdom_ready.size(); ++ii) {
-      SdomId sdom_id = sdom_ready[ii];
-
+    for(SdomId sdom_id : sdom_ready){
       auto upwind = field_upwind.getView(sdom_id);
 
       if(upwind(Dimension{0}) == -1){
@@ -74,32 +73,29 @@ void Kripke::SweepSolver (Kripke::Core::DataStore &data_store, std::vector<SdomI
     // The subdomains of a ready list are mutually independent, and a single
     // sweep kernel fills only a fraction of a GPU, so on a GPU architecture
     // the ready list is launched concurrently over the backend's stream pool.
-    int const num_streams = std::min<int>(
-        Kripke::Kernel::numSweepStreams(data_store), sdom_ready.size());
+    size_t const num_streams = std::min(stream_capacity, sdom_ready.size());
 
     if(num_streams > 1){
       Kripke::Kernel::prepareSweepSubdomains(data_store, sdom_ready);
 
-      std::vector<RAJA::resources::Event> done;
       done.reserve(sdom_ready.size());
-      for (auto ii = 0; ii < sdom_ready.size(); ++ii) {
+      for(size_t ii = 0; ii < sdom_ready.size(); ++ii){
         done.push_back(Kripke::Kernel::sweepSubdomain(data_store,
-            sdom_ready[ii], (int)(ii % num_streams)));
+            sdom_ready[ii], static_cast<int>(ii % num_streams)));
       }
 
-      // Mark each subdomain complete (and do its communication) as soon as
-      // its own sweep has finished, while the rest of the list still runs.
-      for (auto ii = 0; ii < sdom_ready.size(); ++ii) {
+      // Wait in ready-list order and release each subdomain's communication
+      // after its own event completes; later sweeps may still be running.
+      for(size_t ii = 0; ii < sdom_ready.size(); ++ii){
         done[ii].wait();
         comm->markComplete(sdom_ready[ii]);
       }
+      done.clear(); // Release completed events, retaining storage for the next batch.
     }
     else {
-      for (auto ii = 0; ii < sdom_ready.size(); ++ii) {
-        SdomId sdom_id = sdom_ready[ii];
-
+      for(SdomId sdom_id : sdom_ready){
         // Perform subdomain sweep
-        Kripke::Kernel::sweepSubdomain(data_store, Kripke::SdomId{sdom_id});
+        Kripke::Kernel::sweepSubdomain(data_store, sdom_id);
 
         // Mark as complete (and do any communication)
         comm->markComplete(sdom_id);

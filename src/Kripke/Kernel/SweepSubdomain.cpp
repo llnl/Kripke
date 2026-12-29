@@ -16,7 +16,16 @@
 using namespace Kripke;
 using namespace Kripke::Core;
 
+namespace {
+// The bundled CAMP CUDA and HIP pools each contain 16 streams and expose
+// no public capacity query. Keep this value in sync when updating CAMP;
+// changing it here does not resize CAMP's pools.
+constexpr int sweep_stream_pool_size = 16;
 
+template<typename AL>
+using SweepResource = RAJA::resources::resource_from_pol_t<
+    typename Kripke::Arch::Policy_SweepSubdomains<AL>::ExecPolicy>;
+}
 
 struct SweepSdom {
 
@@ -147,25 +156,16 @@ RAJA::resources::Event Kripke::Kernel::sweepSubdomain(
   return done;
 }
 
-namespace {
-template<typename AL>
-using SweepResource = RAJA::resources::resource_from_pol_t<
-    typename Kripke::Arch::Policy_SweepSubdomains<AL>::ExecPolicy>;
-
-struct SweepStreams {
-  template<typename AL>
-  void operator()(AL, int &n) const {
-    // camp's per-backend stream pool size; host policies run synchronously
-    n = std::is_same<SweepResource<AL>, RAJA::resources::Host>::value ? 0 : 16;
-  }
-};
-}
-
 int Kripke::Kernel::numSweepStreams(Kripke::Core::DataStore &data_store)
 {
   ArchLayoutV al_v = data_store.getVariable<ArchLayout>("al").al_v;
   int n = 0;
-  Kripke::dispatch(al_v, SweepStreams{}, n);
+  // CPU policies run synchronously and need no streams (n = 0).
+  // GPU policies use asynchronous streams and report the pool capacity.
+  Kripke::dispatch(al_v, [&n](auto al){
+    n = std::is_same<SweepResource<decltype(al)>, RAJA::resources::Host>::value
+        ? 0 : sweep_stream_pool_size;
+  });
   return n;
 }
 
