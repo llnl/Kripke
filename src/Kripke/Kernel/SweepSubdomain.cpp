@@ -152,16 +152,6 @@ struct SweepStreams {
     n = std::is_same<SweepResource<AL>, RAJA::resources::Host>::value ? 0 : 16;
   }
 };
-struct SweepSynchronize {
-  template<typename AL>
-  void operator()(AL) const {
-    // CHAI's moves and the boundary clears run on the backend's default
-    // stream; wait for it before launching on the pool.
-    if constexpr(!std::is_same<SweepResource<AL>, RAJA::resources::Host>::value){
-      SweepResource<AL>::get_default().wait();
-    }
-  }
-};
 }
 
 int Kripke::Kernel::numSweepStreams(Kripke::Core::DataStore &data_store)
@@ -172,8 +162,34 @@ int Kripke::Kernel::numSweepStreams(Kripke::Core::DataStore &data_store)
   return n;
 }
 
-void Kripke::Kernel::synchronizeDevice(Kripke::Core::DataStore &data_store)
+void Kripke::Kernel::prepareSweepSubdomains(
+    Kripke::Core::DataStore &data_store,
+    std::vector<Kripke::SdomId> const &subdomains)
 {
   ArchLayoutV al_v = data_store.getVariable<ArchLayout>("al").al_v;
-  Kripke::dispatch(al_v, SweepSynchronize{});
+  Kripke::dispatch(al_v, [&](auto al){
+    using Res = SweepResource<decltype(al)>;
+    if constexpr(!std::is_same<Res, RAJA::resources::Host>::value){
+      // Keep this list in sync with the device views in SweepSdom. Request
+      // every field before any pooled launch: CHAI may move host-touched
+      // data asynchronously when its device pointer is first requested.
+      for(SdomId sd : subdomains){
+        data_store.getVariable<Field_IPlane>("i_plane").getDeviceData(sd);
+        data_store.getVariable<Field_JPlane>("j_plane").getDeviceData(sd);
+        data_store.getVariable<Field_KPlane>("k_plane").getDeviceData(sd);
+        data_store.getVariable<Field_Direction2Double>("quadrature/xcos").getDeviceData(sd);
+        data_store.getVariable<Field_Direction2Double>("quadrature/ycos").getDeviceData(sd);
+        data_store.getVariable<Field_Direction2Double>("quadrature/zcos").getDeviceData(sd);
+        data_store.getVariable<Field_ZoneI2Double>("dx").getDeviceData(sd);
+        data_store.getVariable<Field_ZoneJ2Double>("dy").getDeviceData(sd);
+        data_store.getVariable<Field_ZoneK2Double>("dz").getDeviceData(sd);
+        data_store.getVariable<Field_SigmaTZonal>("sigt_zonal").getDeviceData(sd);
+        data_store.getVariable<Field_Flux>("psi").getDeviceData(sd);
+        data_store.getVariable<Field_Flux>("rhs").getDeviceData(sd);
+      }
+      // Copies and boundary clears must finish on the default stream
+      // before any independent sweep starts on a pooled stream.
+      Res::get_default().wait();
+    }
+  });
 }

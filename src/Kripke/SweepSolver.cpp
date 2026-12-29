@@ -78,28 +78,7 @@ void Kripke::SweepSolver (Kripke::Core::DataStore &data_store, std::vector<SdomI
         Kripke::Kernel::numSweepStreams(data_store), sdom_ready.size());
 
     if(num_streams > 1){
-      // CHAI moves a chunk to the device (asynchronously, on the default
-      // stream) the first time its device pointer is requested after a host
-      // touch: received planes, and on first use the quadrature and mesh
-      // fields generated on the host.  Request every field the sweeps read
-      // here, then synchronize, so no pooled sweep races a move or a
-      // boundary clear.
-      for (auto ii = 0; ii < sdom_ready.size(); ++ii) {
-        SdomId sd = sdom_ready[ii];
-        data_store.getVariable<Field_IPlane>("i_plane").getDeviceData(sd);
-        data_store.getVariable<Field_JPlane>("j_plane").getDeviceData(sd);
-        data_store.getVariable<Field_KPlane>("k_plane").getDeviceData(sd);
-        data_store.getVariable<Field_Direction2Double>("quadrature/xcos").getDeviceData(sd);
-        data_store.getVariable<Field_Direction2Double>("quadrature/ycos").getDeviceData(sd);
-        data_store.getVariable<Field_Direction2Double>("quadrature/zcos").getDeviceData(sd);
-        data_store.getVariable<Field_ZoneI2Double>("dx").getDeviceData(sd);
-        data_store.getVariable<Field_ZoneJ2Double>("dy").getDeviceData(sd);
-        data_store.getVariable<Field_ZoneK2Double>("dz").getDeviceData(sd);
-        data_store.getVariable<Field_SigmaTZonal>("sigt_zonal").getDeviceData(sd);
-        data_store.getVariable<Field_Flux>("psi").getDeviceData(sd);
-        data_store.getVariable<Field_Flux>("rhs").getDeviceData(sd);
-      }
-      Kripke::Kernel::synchronizeDevice(data_store);
+      Kripke::Kernel::prepareSweepSubdomains(data_store, sdom_ready);
 
       std::vector<RAJA::resources::Event> done;
       done.reserve(sdom_ready.size());

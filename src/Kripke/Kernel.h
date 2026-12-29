@@ -12,6 +12,7 @@
 #include <Kripke/ArchLayout.h>
 #include <Kripke/Core/DataStore.h>
 #include <utility>
+#include <vector>
 
 namespace Kripke {
 
@@ -138,8 +139,11 @@ namespace Kripke {
     // architecture runs sweeps synchronously).
     int numSweepStreams(Kripke::Core::DataStore &data_store);
 
-    // Wait for the architecture's default device stream (no-op on the host).
-    void synchronizeDevice(Kripke::Core::DataStore &data_store);
+    // Make a ready batch's sweep fields available on the device and wait for
+    // default-stream copies and boundary clears before pooled launches.
+    // No-op for host sweep policies.
+    void prepareSweepSubdomains(Kripke::Core::DataStore &data_store,
+                                std::vector<Kripke::SdomId> const &subdomains);
 
 
     template<typename FieldType>
