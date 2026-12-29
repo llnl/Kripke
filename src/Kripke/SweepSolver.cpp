@@ -48,16 +48,15 @@ void Kripke::SweepSolver (Kripke::Core::DataStore &data_store, std::vector<SdomI
   }
 
   auto &field_upwind = data_store.getVariable<Field_Adjacency>("upwind");
+  size_t const stream_capacity = Kripke::Kernel::numSweepStreams(data_store);
+  std::vector<RAJA::resources::Event> done;
 
   /* Loop until we have finished all of our work */
   while(comm->workRemaining()) {
-    std::vector<SdomId> sdom_ready;
-    sdom_ready = comm->readySubdomains();
+    auto const sdom_ready = comm->readySubdomains();
 
     // Clear boundary conditions of the ready list
-    for (auto ii = 0; ii < sdom_ready.size(); ++ii) {
-      SdomId sdom_id = sdom_ready[ii];
-
+    for(SdomId sdom_id : sdom_ready){
       auto upwind = field_upwind.getView(sdom_id);
 
       if(upwind(Dimension{0}) == -1){
@@ -74,53 +73,29 @@ void Kripke::SweepSolver (Kripke::Core::DataStore &data_store, std::vector<SdomI
     // The subdomains of a ready list are mutually independent, and a single
     // sweep kernel fills only a fraction of a GPU, so on a GPU architecture
     // the ready list is launched concurrently over the backend's stream pool.
-    int const num_streams = std::min<int>(
-        Kripke::Kernel::numSweepStreams(data_store), sdom_ready.size());
+    size_t const num_streams = std::min(stream_capacity, sdom_ready.size());
 
     if(num_streams > 1){
-      // CHAI moves a chunk to the device (asynchronously, on the default
-      // stream) the first time its device pointer is requested after a host
-      // touch: received planes, and on first use the quadrature and mesh
-      // fields generated on the host.  Request every field the sweeps read
-      // here, then synchronize, so no pooled sweep races a move or a
-      // boundary clear.
-      for (auto ii = 0; ii < sdom_ready.size(); ++ii) {
-        SdomId sd = sdom_ready[ii];
-        data_store.getVariable<Field_IPlane>("i_plane").getDeviceData(sd);
-        data_store.getVariable<Field_JPlane>("j_plane").getDeviceData(sd);
-        data_store.getVariable<Field_KPlane>("k_plane").getDeviceData(sd);
-        data_store.getVariable<Field_Direction2Double>("quadrature/xcos").getDeviceData(sd);
-        data_store.getVariable<Field_Direction2Double>("quadrature/ycos").getDeviceData(sd);
-        data_store.getVariable<Field_Direction2Double>("quadrature/zcos").getDeviceData(sd);
-        data_store.getVariable<Field_ZoneI2Double>("dx").getDeviceData(sd);
-        data_store.getVariable<Field_ZoneJ2Double>("dy").getDeviceData(sd);
-        data_store.getVariable<Field_ZoneK2Double>("dz").getDeviceData(sd);
-        data_store.getVariable<Field_SigmaTZonal>("sigt_zonal").getDeviceData(sd);
-        data_store.getVariable<Field_Flux>("psi").getDeviceData(sd);
-        data_store.getVariable<Field_Flux>("rhs").getDeviceData(sd);
-      }
-      Kripke::Kernel::synchronizeDevice(data_store);
+      Kripke::Kernel::prepareSweepSubdomains(data_store, sdom_ready);
 
-      std::vector<RAJA::resources::Event> done;
       done.reserve(sdom_ready.size());
-      for (auto ii = 0; ii < sdom_ready.size(); ++ii) {
+      for(size_t ii = 0; ii < sdom_ready.size(); ++ii){
         done.push_back(Kripke::Kernel::sweepSubdomain(data_store,
-            sdom_ready[ii], (int)(ii % num_streams)));
+            sdom_ready[ii], static_cast<int>(ii % num_streams)));
       }
 
-      // Mark each subdomain complete (and do its communication) as soon as
-      // its own sweep has finished, while the rest of the list still runs.
-      for (auto ii = 0; ii < sdom_ready.size(); ++ii) {
+      // Wait in ready-list order and release each subdomain's communication
+      // after its own event completes; later sweeps may still be running.
+      for(size_t ii = 0; ii < sdom_ready.size(); ++ii){
         done[ii].wait();
         comm->markComplete(sdom_ready[ii]);
       }
+      done.clear(); // Release completed events, retaining storage for the next batch.
     }
     else {
-      for (auto ii = 0; ii < sdom_ready.size(); ++ii) {
-        SdomId sdom_id = sdom_ready[ii];
-
+      for(SdomId sdom_id : sdom_ready){
         // Perform subdomain sweep
-        Kripke::Kernel::sweepSubdomain(data_store, Kripke::SdomId{sdom_id});
+        Kripke::Kernel::sweepSubdomain(data_store, sdom_id);
 
         // Mark as complete (and do any communication)
         comm->markComplete(sdom_id);

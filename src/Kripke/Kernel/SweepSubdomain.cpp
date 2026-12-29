@@ -16,7 +16,16 @@
 using namespace Kripke;
 using namespace Kripke::Core;
 
+namespace {
+// The bundled CAMP CUDA and HIP pools each contain 16 streams and expose
+// no public capacity query. Keep this value in sync when updating CAMP;
+// changing it here does not resize CAMP's pools.
+constexpr int sweep_stream_pool_size = 16;
 
+template<typename AL>
+using SweepResource = RAJA::resources::resource_from_pol_t<
+    typename Kripke::Arch::Policy_SweepSubdomains<AL>::ExecPolicy>;
+}
 
 struct SweepSdom {
 
@@ -110,18 +119,25 @@ struct SweepSdom {
 
         };
 
-    // A policy that runs on a device stream (camp Cuda or Hip resource) can
-    // be launched on a slot of that backend's stream pool.
+    // Use the resource type for this execution policy: Host, Cuda, or Hip.
     using Res = RAJA::resources::resource_from_pol_t<ExecPolicy>;
+    // GPU: a nonnegative slot selects that stream in CAMP's pool; a negative
+    // slot uses the default resource, as RAJA::kernel did.
+    // CPU: Host ignores the slot, and the sweep executes synchronously.
+    // Res{} selects a pooled GPU stream, so the fallback needs get_default().
+    Res res = stream_slot >= 0 ? Res(stream_slot) : Res::get_default();
+    RAJA::kernel_resource<ExecPolicy>(segments, res, body);
+
+    // For a pooled GPU launch, return a completion event that SweepSolver
+    // waits on before marking this subdomain complete and communicating.
+    // Recording the event does not wait for the sweep to finish.
+    // Host and default-stream calls leave done empty, as before; an empty
+    // event does not mean that a default-stream GPU sweep has finished.
     if constexpr(!std::is_same<Res, RAJA::resources::Host>::value){
       if(stream_slot >= 0){
-        Res res(stream_slot);
-        RAJA::kernel_resource<ExecPolicy>(segments, res, body);
         done = res.get_event_erased();
-        return;
       }
     }
-    RAJA::kernel<ExecPolicy>(segments, body);
   }
 };
 
@@ -140,40 +156,47 @@ RAJA::resources::Event Kripke::Kernel::sweepSubdomain(
   return done;
 }
 
-namespace {
-template<typename AL>
-using SweepResource = RAJA::resources::resource_from_pol_t<
-    typename Kripke::Arch::Policy_SweepSubdomains<AL>::ExecPolicy>;
-
-struct SweepStreams {
-  template<typename AL>
-  void operator()(AL, int &n) const {
-    // camp's per-backend stream pool size; host policies run synchronously
-    n = std::is_same<SweepResource<AL>, RAJA::resources::Host>::value ? 0 : 16;
-  }
-};
-struct SweepSynchronize {
-  template<typename AL>
-  void operator()(AL) const {
-    // CHAI's moves and the boundary clears run on the backend's default
-    // stream; wait for it before launching on the pool.
-    if constexpr(!std::is_same<SweepResource<AL>, RAJA::resources::Host>::value){
-      SweepResource<AL>::get_default().wait();
-    }
-  }
-};
-}
-
 int Kripke::Kernel::numSweepStreams(Kripke::Core::DataStore &data_store)
 {
   ArchLayoutV al_v = data_store.getVariable<ArchLayout>("al").al_v;
   int n = 0;
-  Kripke::dispatch(al_v, SweepStreams{}, n);
+  // CPU policies run synchronously and need no streams (n = 0).
+  // GPU policies use asynchronous streams and report the pool capacity.
+  Kripke::dispatch(al_v, [&n](auto al){
+    n = std::is_same<SweepResource<decltype(al)>, RAJA::resources::Host>::value
+        ? 0 : sweep_stream_pool_size;
+  });
   return n;
 }
 
-void Kripke::Kernel::synchronizeDevice(Kripke::Core::DataStore &data_store)
+void Kripke::Kernel::prepareSweepSubdomains(
+    Kripke::Core::DataStore &data_store,
+    std::vector<Kripke::SdomId> const &subdomains)
 {
   ArchLayoutV al_v = data_store.getVariable<ArchLayout>("al").al_v;
-  Kripke::dispatch(al_v, SweepSynchronize{});
+  Kripke::dispatch(al_v, [&](auto al){
+    using Res = SweepResource<decltype(al)>;
+    if constexpr(!std::is_same<Res, RAJA::resources::Host>::value){
+      // Keep this list in sync with the device views in SweepSdom. Request
+      // every field before any pooled launch: CHAI may move host-touched
+      // data asynchronously when its device pointer is first requested.
+      for(SdomId sd : subdomains){
+        data_store.getVariable<Field_IPlane>("i_plane").getDeviceData(sd);
+        data_store.getVariable<Field_JPlane>("j_plane").getDeviceData(sd);
+        data_store.getVariable<Field_KPlane>("k_plane").getDeviceData(sd);
+        data_store.getVariable<Field_Direction2Double>("quadrature/xcos").getDeviceData(sd);
+        data_store.getVariable<Field_Direction2Double>("quadrature/ycos").getDeviceData(sd);
+        data_store.getVariable<Field_Direction2Double>("quadrature/zcos").getDeviceData(sd);
+        data_store.getVariable<Field_ZoneI2Double>("dx").getDeviceData(sd);
+        data_store.getVariable<Field_ZoneJ2Double>("dy").getDeviceData(sd);
+        data_store.getVariable<Field_ZoneK2Double>("dz").getDeviceData(sd);
+        data_store.getVariable<Field_SigmaTZonal>("sigt_zonal").getDeviceData(sd);
+        data_store.getVariable<Field_Flux>("psi").getDeviceData(sd);
+        data_store.getVariable<Field_Flux>("rhs").getDeviceData(sd);
+      }
+      // Copies and boundary clears must finish on the default stream
+      // before any independent sweep starts on a pooled stream.
+      Res::get_default().wait();
+    }
+  });
 }

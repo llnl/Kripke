@@ -207,6 +207,12 @@ struct Policy_LPlusTimes<ArchLayoutT<ArchT_OpenMP, LayoutT_ZGD>> {
 
 
 
+#if defined(KRIPKE_USE_CUDA) || defined(KRIPKE_USE_HIP)
+// DGZ/GDZ spread zone tiles across grid x; y/z carry direction and group.
+// Retain 1024 threads per zone tile with the existing kernel launchers.
+constexpr int lplustimes_gpu_block_size = 1024;
+#endif
+
 #ifdef KRIPKE_USE_CUDA
 
 template<>
@@ -216,7 +222,7 @@ struct Policy_LPlusTimes<ArchLayoutT<ArchT_CUDA, LayoutT_DGZ>> {
       CudaKernel<
         For<0, cuda_block_z_loop, // Direction
           For<2, cuda_block_y_loop, // group
-            For<3, cuda_global_size_x_direct<1024>, // zone
+            For<3, cuda_global_size_x_direct<lplustimes_gpu_block_size>, // zone
               For<1, seq_exec, // Moment
                 Lambda<0>
               >
@@ -252,7 +258,7 @@ struct Policy_LPlusTimes<ArchLayoutT<ArchT_CUDA, LayoutT_GDZ>> {
         CudaKernel<
           For<2, cuda_block_z_loop, // group
             For<0, cuda_block_y_loop, // direction
-              For<3, cuda_global_size_x_direct<1024>, // zone
+              For<3, cuda_global_size_x_direct<lplustimes_gpu_block_size>, // zone
                 For<1, seq_exec, // Moment
                   Lambda<0>
                 >
@@ -332,7 +338,7 @@ struct Policy_LPlusTimes<ArchLayoutT<ArchT_HIP, LayoutT_DGZ>> {
       HipKernel<
         For<0, hip_block_z_loop, // Direction
           For<2, hip_block_y_loop, // group
-            For<3, hip_global_size_x_direct<1024>, // zone
+            For<3, hip_global_size_x_direct<lplustimes_gpu_block_size>, // zone
               For<1, seq_exec, // Moment
                 Lambda<0>
               >
@@ -368,7 +374,7 @@ struct Policy_LPlusTimes<ArchLayoutT<ArchT_HIP, LayoutT_GDZ>> {
         HipKernel<
           For<2, hip_block_z_loop, // group
             For<0, hip_block_y_loop, // direction
-              For<3, hip_global_size_x_direct<1024>, // zone
+              For<3, hip_global_size_x_direct<lplustimes_gpu_block_size>, // zone
                 For<1, seq_exec, // Moment
                   Lambda<0>
                 >
